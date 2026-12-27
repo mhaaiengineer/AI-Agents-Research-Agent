@@ -1,3 +1,4 @@
+from dataclasses import dataclass, field
 import html
 import os
 import re
@@ -13,66 +14,70 @@ from google.genai import types
 load_dotenv(dotenv_path=Path(__file__).resolve().parent / ".env", override=True)
 
 MAX_STEPS = 6
-SEARCHED_URLS: set[str] = set()
-FETCHED_URLS: set[str] = set()
 
 
-def web_search(query: str, max_results: int = 5) -> dict:
-    """Search the web for general pages and return titles, URLs, and snippets."""
-    try:
-        results = list(DDGS().text(query, max_results=max_results) or [])
-    except Exception as exc:
-        return {"ok": False, "error": f"web_search failed: {exc}", "results": []}
+@dataclass
+class ResearchSession:
+    """Per-run state for URLs discovered and verified during a single agent execution."""
 
-    cleaned = []
-    for item in results:
-        url = (item.get("href") or "").strip()
-        if not url:
-            continue
-        SEARCHED_URLS.add(url)
-        cleaned.append(
-            {
-                "title": (item.get("title") or "").strip(),
+    searched_urls: set[str] = field(default_factory=set)
+    fetched_urls: set[str] = field(default_factory=set)
+
+    def web_search(self, query: str, max_results: int = 5) -> dict:
+        """Search the web for general pages and return titles, URLs, and snippets."""
+        try:
+            results = list(DDGS().text(query, max_results=max_results) or [])
+        except Exception as exc:
+            return {"ok": False, "error": f"web_search failed: {exc}", "results": []}
+
+        cleaned = []
+        for item in results:
+            url = (item.get("href") or "").strip()
+            if not url:
+                continue
+            self.searched_urls.add(url)
+            cleaned.append(
+                {
+                    "title": (item.get("title") or "").strip(),
+                    "url": url,
+                    "snippet": (item.get("body") or "").strip(),
+                }
+            )
+
+        if not cleaned:
+            return {"ok": False, "error": "No web results returned.", "results": []}
+        return {"ok": True, "results": cleaned}
+
+    def fetch_page_excerpt(self, url: str, max_chars: int = 2000) -> dict:
+        """Fetch a plain-text excerpt from a specific HTTP/HTTPS URL for verification."""
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https"):
+            return {
+                "ok": False,
+                "error": "Invalid URL scheme (must be http/https).",
                 "url": url,
-                "snippet": (item.get("body") or "").strip(),
+                "excerpt": "",
             }
-        )
 
-    if not cleaned:
-        return {"ok": False, "error": "No web results returned.", "results": []}
-    return {"ok": True, "results": cleaned}
+        try:
+            resp = requests.get(
+                url,
+                timeout=10,
+                headers={"User-Agent": "ResearchAgent/1.0"},
+            )
+            resp.raise_for_status()
+        except Exception as exc:
+            return {"ok": False, "error": f"Fetch failed: {exc}", "url": url, "excerpt": ""}
 
+        text = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", resp.text, flags=re.S | re.I)
+        text = re.sub(r"<[^>]+>", " ", text)
+        text = html.unescape(text)
+        text = re.sub(r"\s+", " ", text).strip()
+        if not text:
+            return {"ok": False, "error": "Page contained no readable text.", "url": url, "excerpt": ""}
 
-def fetch_page_excerpt(url: str, max_chars: int = 2000) -> dict:
-    """Fetch a plain-text excerpt from a specific HTTP/HTTPS URL for verification."""
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https"):
-        return {
-            "ok": False,
-            "error": "Invalid URL scheme (must be http/https).",
-            "url": url,
-            "excerpt": "",
-        }
-
-    try:
-        resp = requests.get(
-            url,
-            timeout=10,
-            headers={"User-Agent": "ResearchAgent/1.0"},
-        )
-        resp.raise_for_status()
-    except Exception as exc:
-        return {"ok": False, "error": f"Fetch failed: {exc}", "url": url, "excerpt": ""}
-
-    text = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", resp.text, flags=re.S | re.I)
-    text = re.sub(r"<[^>]+>", " ", text)
-    text = html.unescape(text)
-    text = re.sub(r"\s+", " ", text).strip()
-    if not text:
-        return {"ok": False, "error": "Page contained no readable text.", "url": url, "excerpt": ""}
-
-    FETCHED_URLS.add(url)
-    return {"ok": True, "url": url, "excerpt": text[:max_chars]}
+        self.fetched_urls.add(url)
+        return {"ok": True, "url": url, "excerpt": text[:max_chars]}
 
 
 def run_research_agent(question: str, max_steps: int = MAX_STEPS) -> str:
@@ -80,9 +85,7 @@ def run_research_agent(question: str, max_steps: int = MAX_STEPS) -> str:
     if not api_key:
         raise RuntimeError("Missing GEMINI_API_KEY in environment or .env")
 
-    SEARCHED_URLS.clear()
-    FETCHED_URLS.clear()
-
+    session = ResearchSession()
     model_name = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
     client = genai.Client(api_key=api_key)
     chat = client.chats.create(
@@ -94,7 +97,7 @@ def run_research_agent(question: str, max_steps: int = MAX_STEPS) -> str:
                 "Cite sources inline as [URL] and include a final 'Sources' section listing every cited URL. "
                 "If a tool fails or returns nothing, state clearly what could not be verified instead of guessing."
             ),
-            tools=[web_search, fetch_page_excerpt],
+            tools=[session.web_search, session.fetch_page_excerpt],
             temperature=0.2,
         ),
     )
@@ -135,15 +138,15 @@ def run_research_agent(question: str, max_steps: int = MAX_STEPS) -> str:
 
     answer = "\n\n".join(collected_texts) if collected_texts else "No answer could be generated."
 
-    if FETCHED_URLS:
-        fetched_list = "\n".join(f"- {u}" for u in sorted(FETCHED_URLS))
-        answer += f"\n\n---\nVerified URLs fetched in this session ({len(FETCHED_URLS)}):\n{fetched_list}"
+    if session.fetched_urls:
+        fetched_list = "\n".join(f"- {u}" for u in sorted(session.fetched_urls))
+        answer += f"\n\n---\nVerified URLs fetched in this session ({len(session.fetched_urls)}):\n{fetched_list}"
     else:
         answer += "\n\n---\nNote: No URLs were successfully fetched during this session."
 
-    if SEARCHED_URLS:
-        searched_list = "\n".join(f"- {u}" for u in sorted(SEARCHED_URLS))
-        answer += f"\n\nSearch result URLs discovered ({len(SEARCHED_URLS)}):\n{searched_list}"
+    if session.searched_urls:
+        searched_list = "\n".join(f"- {u}" for u in sorted(session.searched_urls))
+        answer += f"\n\nSearch result URLs discovered ({len(session.searched_urls)}):\n{searched_list}"
 
     return answer
 
